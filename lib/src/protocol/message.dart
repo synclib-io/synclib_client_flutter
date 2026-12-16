@@ -171,6 +171,8 @@ class ChangeMessage extends SyncMessage {
   final Map<String, dynamic>? data;
   final int? seqnum;
   final DateTime? timestamp;
+  /// Optional row-partition scope IDs attached by the server for scoped broadcast filtering.
+  final List<String>? scopeIds;
 
   const ChangeMessage({
     required this.table,
@@ -179,6 +181,7 @@ class ChangeMessage extends SyncMessage {
     this.data,
     this.seqnum,
     this.timestamp,
+    this.scopeIds,
   });
 
   @override
@@ -190,6 +193,7 @@ class ChangeMessage extends SyncMessage {
     if (data != null) 'data': data,
     if (seqnum != null) 'seqnum': seqnum,
     if (timestamp != null) 'timestamp': timestamp!.toIso8601String(),
+    if (scopeIds != null) 'scope_ids': scopeIds,
   };
 
   factory ChangeMessage.fromMap(Map<String, dynamic> map) {
@@ -204,6 +208,11 @@ class ChangeMessage extends SyncMessage {
       }
     }
 
+    final rawScopeIds = map['scope_ids'];
+    final scopeIds = rawScopeIds is List
+        ? rawScopeIds.whereType<String>().toList()
+        : null;
+
     return ChangeMessage(
       table: map['table'] as String,
       operation: map['operation'] as String,
@@ -211,6 +220,7 @@ class ChangeMessage extends SyncMessage {
       data: map['data'] as Map<String, dynamic>?,
       seqnum: map['seqnum'] as int?,
       timestamp: timestamp,
+      scopeIds: scopeIds,
     );
   }
 

@@ -3139,8 +3139,54 @@ class SyncClient {
     }
   }
 
+  /// Filter live broadcasts for tables configured exclusively on scoped
+  /// channels: only apply a non-delete change if its `scopeIds` intersect the
+  /// channel's active scopes, preventing out-of-scope rows from leaking into
+  /// local SQLite.
+  bool _shouldApplyRemoteChange(ChangeMessage change) {
+    if (change.operation == 'delete' || change.data?['deleted_at'] != null) {
+      return true;
+    }
+
+    final matching = config.channels
+        .where((ch) => ch.allTableNames.contains(change.table))
+        .toList();
+    if (matching.isEmpty) return true;
+    if (matching.any((ch) => _activeScopesFor(ch) == null)) return true;
+
+    final active = <String>{};
+    for (final ch in matching) {
+      final scopes = _activeScopesFor(ch);
+      if (scopes != null) active.addAll(scopes);
+    }
+    if (active.isEmpty) return false;
+
+    List<String>? rowScopes = change.scopeIds;
+    if (rowScopes == null && change.data != null) {
+      dynamic doc = change.data!['document'];
+      if (doc is String) {
+        try {
+          doc = jsonDecode(doc);
+        } catch (_) {
+          doc = null;
+        }
+      }
+      if (doc is Map) {
+        final raw = doc['scope_ids'] ?? doc['scopeIds'];
+        if (raw is List) {
+          rowScopes = raw.whereType<String>().toList();
+        }
+      }
+    }
+    if (rowScopes == null) return false;
+    return rowScopes.any(active.contains);
+  }
+
   /// Apply a single remote change to local database
   Future<void> _applyRemoteChange(ChangeMessage change) async {
+    if (!_shouldApplyRemoteChange(change)) {
+      return;
+    }
     try {
       // Check if this is a soft-deleted row - delete locally instead of inserting
       if (change.data?['deleted_at'] != null) {
@@ -3232,6 +3278,7 @@ class SyncClient {
       int skippedCount = 0;
       try {
         for (final change in changes) {
+          if (!_shouldApplyRemoteChange(change)) continue;
           try {
             // Check if this is a soft-deleted row - delete locally instead of inserting
             if (change.data?['deleted_at'] != null) {
@@ -4087,6 +4134,17 @@ class SyncClient {
     if (_scopeCursors != null && tables.isNotEmpty) {
       try {
         await _scopeCursors!.clearForTables(tables);
+        // Also clear active scope cursors for any scoped channel covering these
+        // tables so post-purchase / entitlement re-syncs re-pull scoped rows.
+        final tableSet = tables.toSet();
+        for (final ch in config.channels) {
+          final active = _activeScopesFor(ch);
+          if (active == null) continue;
+          if (!ch.allTableNames.any(tableSet.contains)) continue;
+          for (final scopeId in active) {
+            await _scopeCursors!.remove(scopeId);
+          }
+        }
       } catch (e) {
         _logger.warning('nullOutSeqnums: failed to clear _synclib_cursors: $e');
       }
@@ -4558,6 +4616,13 @@ class SyncClient {
 
     for (final channel in channels) {
       if (channel.tables.isEmpty) continue;
+      // Scoped channels intentionally hold only a subset of the table's rows
+      // locally (the active/visited scopes), so whole-table Merkle verification
+      // would always mismatch and pull every other scope from the server.
+      if (_activeScopesFor(channel) != null) {
+        _logger.fine('Skipping whole-table Merkle on scoped channel ${channel.topic}');
+        continue;
+      }
 
       // Skip tables already verified on a previous (wider-scope) channel.
       final allTables = channel.allTableNames
