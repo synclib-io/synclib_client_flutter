@@ -626,6 +626,12 @@ class _ScopeCursorStore {
   /// Current cursor for a scope unit, or 0 if it has never completed a sync.
   Future<int> get(String unit) async => (await getOrNull(unit)) ?? 0;
 
+  /// Clear a single cursor unit (e.g. when evicting a scope's local rows).
+  Future<void> remove(String unit) async {
+    await _ensure();
+    await _db.exec("DELETE FROM _synclib_cursors WHERE unit = '${_esc(unit)}'");
+  }
+
   /// Clear stored unscoped cursors for the given tables so the next sync
   /// re-pulls them from seqnum 0 (e.g. after subscription/entitlement changes).
   Future<void> clearForTables(List<String> tables) async {
@@ -786,6 +792,30 @@ class SyncClient {
   // local database is open. Null until then / for a purely unscoped client that
   // never issues a scoped pull.
   _ScopeCursorStore? _scopeCursors;
+
+  // Runtime overrides for SyncChannel.activeScopes keyed by channel topic,
+  // updated via `updateActiveScopes(topic, scopeIds)`.
+  final Map<String, List<String>> _activeScopesOverrides = {};
+
+  List<String>? _activeScopesFor(SyncChannel channel) =>
+      _activeScopesOverrides[channel.topic] ?? channel.activeScopes;
+
+  /// Change which scopes a channel is actively syncing at runtime and pull
+  /// any newly-added scopes. Pass the full desired set for [topic] on each
+  /// call (declarative, not a delta). Already-synced scopes are cheap because
+  /// their durable cursor is already at the scope's high-water mark.
+  Future<void> updateActiveScopes(String topic, List<String> scopeIds) async {
+    _activeScopesOverrides[topic] = List<String>.unmodifiable(scopeIds);
+    if (_ws.isConnected) {
+      await syncUnified();
+    }
+  }
+
+  /// Reset a scope's durable pull cursor so it re-pulls from seqnum 0 next
+  /// time it becomes active (call after deleting that scope's local rows).
+  Future<void> resetScopeCursor(String scopeId) async {
+    await _scopeCursors?.remove(scopeId);
+  }
 
   // Maps a scoped pull's stream_id to its scope unit, so `_handleSyncComplete`
   // knows which scope cursor to advance (and only advances at completion).
@@ -2197,7 +2227,7 @@ class SyncClient {
             ?.where((r) => channelTableSet.contains(r.table))
             .toList();
 
-        final active = channel.activeScopes; // null = unscoped
+        final active = _activeScopesFor(channel); // null = unscoped
         if (active == null) {
           // Unscoped: one stored cursor per table (see _tableCursorUnit).
           // For pull-only tables that are never pushed by this client, seed
@@ -2439,7 +2469,7 @@ class SyncClient {
       //    keeps scoping and resumes from the same point.
       final force = (forceRefresh ?? const <String>[]).toSet();
       for (final channel in _pullChannels) {
-        final active = channel.activeScopes; // null = unscoped
+        final active = _activeScopesFor(channel); // null = unscoped
         if (active == null) {
           for (final table in channel.allTableNames) {
             await _httpPullTable(table, channel.topic, forceRefresh: force.contains(table));
