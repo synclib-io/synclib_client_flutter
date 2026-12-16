@@ -116,6 +116,13 @@ class WebSocketManager {
         url,
         socketOptions: PhoenixSocketOptions(
           timeout: const Duration(seconds: 60),
+          // 45s heartbeat keeps idle connections under AWS ALB's 60s idle
+          // timeout; 40s heartbeatTimeout (< 45s so consecutive heartbeats
+          // don't collide on _nextHeartbeatRef) gives 4x the default 10s
+          // tolerance so heavy SQLite batch ingestion doesn't drop the socket
+          // at t=40s mid-sync.
+          heartbeat: const Duration(seconds: 45),
+          heartbeatTimeout: const Duration(seconds: 40),
           params: stringParams,
         ),
       );

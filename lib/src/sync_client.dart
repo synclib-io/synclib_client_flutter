@@ -612,15 +612,29 @@ class _ScopeCursorStore {
 
   static String _esc(String s) => s.replaceAll("'", "''");
 
-  /// Current cursor for a scope unit, or 0 if it has never completed a sync.
-  Future<int> get(String unit) async {
+  /// Current cursor for a scope unit, or null if it has never been stored.
+  Future<int?> getOrNull(String unit) async {
     await _ensure();
     final rows =
         await _db.read("SELECT seqnum FROM _synclib_cursors WHERE unit = '${_esc(unit)}'");
-    if (rows.isEmpty) return 0;
+    if (rows.isEmpty) return null;
     final v = rows.first['seqnum'];
-    if (v == null) return 0;
+    if (v == null) return null;
     return v is int ? v : int.parse(v.toString());
+  }
+
+  /// Current cursor for a scope unit, or 0 if it has never completed a sync.
+  Future<int> get(String unit) async => (await getOrNull(unit)) ?? 0;
+
+  /// Clear stored unscoped cursors for the given tables so the next sync
+  /// re-pulls them from seqnum 0 (e.g. after subscription/entitlement changes).
+  Future<void> clearForTables(List<String> tables) async {
+    await _ensure();
+    for (final table in tables) {
+      await _db.exec(
+        "DELETE FROM _synclib_cursors WHERE unit LIKE 'table:%:${_esc(table)}'",
+      );
+    }
   }
 
   /// Advance a scope unit's cursor. Monotonic: never moves backward, so an
@@ -796,6 +810,8 @@ class SyncClient {
 
   // Unified sync: track active sync operations by stream_id
   final Map<String, Completer<void>> _activeSyncCompleters = {};
+  // Per-stream inactivity timers so healthy large pulls don't hit a fixed wall-clock limit
+  final Map<String, Timer> _activeSyncInactivityTimers = {};
   final Map<String, List<Change>> _activeSyncPendingChanges = {};
 
   // syncOnWrite: subscription to local changes and debounce timer
@@ -2104,10 +2120,26 @@ class SyncClient {
         final active = channel.activeScopes; // null = unscoped
         if (active == null) {
           // Unscoped: one stored cursor per table (see _tableCursorUnit).
-          final channelSeqnums = <String, int>{
-            for (final t in channelTableNames)
-              t: await _scopeCursors!.get(_tableCursorUnit(channel.topic, t)),
+          // For pull-only tables that are never pushed by this client, seed
+          // an absent cursor from local MAX(seqnum) so preloaded.db bundles
+          // and upgrades don't discard existing read-only content and re-pull
+          // every table from 0. Push/bidirectional tables still start at 0
+          // when absent because acked local writes could inflate MAX(seqnum).
+          final pushTableSet = <String>{
+            for (final pc in _pushChannels) ...pc.allTableNames,
           };
+          final isPullOnlyChannel = channel.role == ChannelRole.pull;
+          final channelSeqnums = <String, int>{};
+          for (final t in channelTableNames) {
+            final stored = await _scopeCursors!.getOrNull(_tableCursorUnit(channel.topic, t));
+            if (stored != null) {
+              channelSeqnums[t] = stored;
+            } else if (isPullOnlyChannel && !pushTableSet.contains(t)) {
+              channelSeqnums[t] = await _getMaxSeqnumFromTable(t);
+            } else {
+              channelSeqnums[t] = 0;
+            }
+          }
           final upgraded = await _pullUnit(
             channel: channel,
             tables: channelTableNames,
@@ -2255,17 +2287,39 @@ class SyncClient {
     final completer = Completer<void>();
     _activeSyncCompleters[pullStreamId] = completer;
 
-    await completer.future.timeout(
-      const Duration(seconds: 60),
-      onTimeout: () {
-        _activeSyncCompleters.remove(pullStreamId);
-        _activeSyncPendingChanges.remove(pullStreamId);
-        _streamScopes.remove(pullStreamId);
-        throw TimeoutException('Unified sync timed out on $label', const Duration(seconds: 60));
-      },
-    );
+    // Inactivity timeout (reset on every incoming sync_batch for this stream)
+    // so large initial syncs making steady progress on slow networks/devices
+    // aren't killed by a fixed 60s wall-clock ceiling, while genuinely stalled
+    // streams still fail after 60s of silence.
+    _resetSyncInactivityTimer(pullStreamId, label);
+
+    try {
+      await completer.future;
+    } finally {
+      _cancelSyncInactivityTimer(pullStreamId);
+    }
 
     return false;
+  }
+
+  void _resetSyncInactivityTimer(String streamId, String label) {
+    _activeSyncInactivityTimers[streamId]?.cancel();
+    _activeSyncInactivityTimers[streamId] = Timer(const Duration(seconds: 60), () {
+      _activeSyncInactivityTimers.remove(streamId);
+      final completer = _activeSyncCompleters.remove(streamId);
+      _activeSyncPendingChanges.remove(streamId);
+      _streamScopes.remove(streamId);
+      _streamTopics.remove(streamId);
+      if (completer != null && !completer.isCompleted) {
+        completer.completeError(
+          TimeoutException('Unified sync timed out on $label (60s idle)', const Duration(seconds: 60)),
+        );
+      }
+    });
+  }
+
+  void _cancelSyncInactivityTimer(String streamId) {
+    _activeSyncInactivityTimers.remove(streamId)?.cancel();
   }
 
   // ==========================================================================
@@ -2617,6 +2671,11 @@ class SyncClient {
   Future<void> _handleSyncDataBatch(SyncDataBatchMessage message) async {
     _logger.info('syncUnified: Received batch for ${message.table} with ${message.rows.length} rows');
 
+    // Reset inactivity timer whenever a batch arrives for an active stream
+    if (message.streamId != null && _activeSyncInactivityTimers.containsKey(message.streamId)) {
+      _resetSyncInactivityTimer(message.streamId!, message.table);
+    }
+
     _emitSyncProgress(SyncProgress(
       phase: 'pulling',
       table: message.table,
@@ -2624,6 +2683,10 @@ class SyncClient {
     ));
 
     await applyServerRows(message.table, message.rows);
+
+    // Yield one event-loop turn after each batch so phoenix_socket heartbeat
+    // replies and UI frames aren't starved during large initial sync bursts.
+    await Future<void>.delayed(Duration.zero);
   }
 
   /// Apply a batch of server rows into the local table.
@@ -2786,6 +2849,7 @@ class SyncClient {
 
     // Complete the specific sync operation by streamId if provided
     if (message.streamId != null && _activeSyncCompleters.containsKey(message.streamId)) {
+      _cancelSyncInactivityTimer(message.streamId!);
       final completer = _activeSyncCompleters.remove(message.streamId);
       _activeSyncPendingChanges.remove(message.streamId);
       if (completer != null && !completer.isCompleted) {
@@ -2794,6 +2858,10 @@ class SyncClient {
     } else {
       // Fallback: complete all active sync operations
       // In practice there should only be one, but handle multiple just in case
+      for (final timer in _activeSyncInactivityTimers.values) {
+        timer.cancel();
+      }
+      _activeSyncInactivityTimers.clear();
       for (final entry in _activeSyncCompleters.entries) {
         if (!entry.value.isCompleted) {
           entry.value.complete();
@@ -2946,6 +3014,9 @@ class SyncClient {
       } else if (message is SyncErrorMessage) {
         // Fail the waiting sync now; ignoring this left it hung until the
         // timeout, and every sync in between was skipped.
+        if (message.streamId != null) {
+          _cancelSyncInactivityTimer(message.streamId!);
+        }
         final completer = message.streamId == null ? null : _activeSyncCompleters.remove(message.streamId);
         if (completer != null && !completer.isCompleted) {
           completer.completeError(StateError('Server sync failed: ${message.error ?? 'unknown error'}'));
@@ -3470,6 +3541,10 @@ class SyncClient {
         // waiting for a sync_complete that will never arrive on the dead connection
         if (_activeSyncCompleters.isNotEmpty) {
           _logger.warning('Connection lost with ${_activeSyncCompleters.length} pending sync completers — failing them');
+          for (final timer in _activeSyncInactivityTimers.values) {
+            timer.cancel();
+          }
+          _activeSyncInactivityTimers.clear();
           for (final entry in _activeSyncCompleters.entries) {
             if (!entry.value.isCompleted) {
               entry.value.completeError(
@@ -3894,6 +3969,16 @@ class SyncClient {
         _logger.info('nullOutSeqnums: reset seqnums on $table');
       } catch (e) {
         _logger.warning('nullOutSeqnums: failed on $table (likely no seqnum column): $e');
+      }
+    }
+    // Also clear stored unscoped cursors in _synclib_cursors so the next
+    // syncUnified() actually pulls from seqnum 0 instead of using the stale
+    // cursor from before the entitlement/claim change.
+    if (_scopeCursors != null && tables.isNotEmpty) {
+      try {
+        await _scopeCursors!.clearForTables(tables);
+      } catch (e) {
+        _logger.warning('nullOutSeqnums: failed to clear _synclib_cursors: $e');
       }
     }
   }
@@ -5214,6 +5299,10 @@ class SyncClient {
   Future<void> dispose() async {
     _stopPeriodicSync();
     _syncOnWriteDebounceTimer?.cancel();
+    for (final timer in _activeSyncInactivityTimers.values) {
+      timer.cancel();
+    }
+    _activeSyncInactivityTimers.clear();
     await _localChangeSubscription?.cancel();
     await _messageSubscription?.cancel();
     await _stateSubscription?.cancel();
