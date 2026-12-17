@@ -685,6 +685,9 @@ class SyncClient {
   /// same device_id; on the client: 30s wait, then ChannelTimeoutException
   /// even though the channel is functionally joined and receiving pushes.
   bool _explicitConnectInProgress = false;
+  Completer<void>? _connectDoneCompleter;
+  Future<void>? _joinChannelsFuture;
+  final Map<String, Future<void>> _inFlightChannelJoins = {};
 
   int _lastSyncedSeqnum = 0;
 
@@ -1050,6 +1053,8 @@ class SyncClient {
     // here — we'll call [_joinChannels] explicitly below. See the field
     // docstring for the race this prevents.
     _explicitConnectInProgress = true;
+    final connectCompleter = Completer<void>();
+    _connectDoneCompleter = connectCompleter;
     try {
       // Only disconnect if actually connected or connecting
       // This prevents phoenix_socket's "_joinedOnce" assertion error on reconnect
@@ -1069,6 +1074,12 @@ class SyncClient {
       await _joinChannels();
     } finally {
       _explicitConnectInProgress = false;
+      if (!connectCompleter.isCompleted) {
+        connectCompleter.complete();
+      }
+      if (identical(_connectDoneCompleter, connectCompleter)) {
+        _connectDoneCompleter = null;
+      }
     }
   }
 
@@ -1314,8 +1325,24 @@ class SyncClient {
     );
   }
 
-  /// Join all configured channels
-  Future<void> _joinChannels() async {
+  /// Join all configured channels (deduplicated if already in flight)
+  Future<void> _joinChannels() {
+    final existing = _joinChannelsFuture;
+    if (existing != null) {
+      _logger.info('_joinChannels already in flight, awaiting existing future');
+      return existing;
+    }
+    final future = _joinChannelsImpl();
+    _joinChannelsFuture = future;
+    future.whenComplete(() {
+      if (identical(_joinChannelsFuture, future)) {
+        _joinChannelsFuture = null;
+      }
+    });
+    return future;
+  }
+
+  Future<void> _joinChannelsImpl() async {
     // Clear channel states for fresh connection
     _channelStates.clear();
 
@@ -1609,6 +1636,59 @@ class SyncClient {
       throw StateError('Not connected. Call connect() first.');
     }
 
+    final topic = channel.topic;
+
+    // If this channel is already joined, return immediately (idempotent).
+    if (_ws.isChannelJoined(topic) && (_channelStates[topic]?.joined ?? false)) {
+      _logger.info('Channel $topic is already joined, skipping duplicate join');
+      return;
+    }
+
+    // If connect() or _joinChannels() is currently joining configured channels
+    // (including this one), wait for that to finish instead of racing a second
+    // phx_join against it.
+    final isConfiguredChannel = config.channels.any((c) => c.topic == topic);
+    if (isConfiguredChannel) {
+      if (_connectDoneCompleter != null) {
+        _logger.info('Channel $topic is part of an in-flight connect(), awaiting completion');
+        await _connectDoneCompleter!.future;
+        if (_ws.isChannelJoined(topic) && (_channelStates[topic]?.joined ?? false)) {
+          return;
+        }
+        if (!_ws.isConnected) {
+          throw StateError('Not connected after awaiting connect().');
+        }
+      } else if (_joinChannelsFuture != null) {
+        _logger.info('Channel $topic is being joined by _joinChannels(), awaiting completion');
+        await _joinChannelsFuture;
+        if (_ws.isChannelJoined(topic) && (_channelStates[topic]?.joined ?? false)) {
+          return;
+        }
+        if (!_ws.isConnected) {
+          throw StateError('Not connected after awaiting _joinChannels().');
+        }
+      }
+    }
+
+    // Deduplicate concurrent joinChannel() calls for the same topic.
+    final inFlight = _inFlightChannelJoins[topic];
+    if (inFlight != null) {
+      _logger.info('joinChannel($topic) already in flight, awaiting existing future');
+      return inFlight;
+    }
+
+    final future = _joinChannelImpl(channel);
+    _inFlightChannelJoins[topic] = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_inFlightChannelJoins[topic], future)) {
+        _inFlightChannelJoins.remove(topic);
+      }
+    }
+  }
+
+  Future<void> _joinChannelImpl(SyncChannel channel) async {
     final topic = channel.topic;
     _logger.info('Joining additional channel: $topic');
 

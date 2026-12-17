@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:phoenix_socket/phoenix_socket.dart';
 import 'package:logging/logging.dart';
 import '../protocol/message.dart';
@@ -25,12 +26,14 @@ class WebSocketManager {
 
   PhoenixSocket? _socket;
   final Map<String, PhoenixChannel> _channels = {};
+  final Map<String, Future<Map<String, dynamic>>> _inFlightJoins = {};
   ConnectionState _state = ConnectionState.disconnected;
   StreamController<SyncMessage>? _messageController;
   StreamController<ConnectionState>? _stateController;
   StreamSubscription? _closeSub;
   StreamSubscription? _errorSub;
   StreamSubscription? _openSub;
+  Timer? _reconnectTimer;
   int _reconnectAttempts = 0;
   Map<String, dynamic>? _connectionParams;
   DateTime? _connectStartTime;
@@ -69,6 +72,7 @@ class WebSocketManager {
 
     // Reset intentional disconnect flag when connecting
     _intentionalDisconnect = false;
+    _cancelReconnectTimer();
 
     // Store params for reconnection
     if (params != null) {
@@ -79,23 +83,7 @@ class WebSocketManager {
     // This ensures we don't have stale channel objects with _joinedOnce = true
     if (_socket != null) {
       _logger.info('Cleaning up existing socket before reconnect');
-      // Cancel stream subscriptions first to prevent stale callbacks
-      _closeSub?.cancel();
-      _errorSub?.cancel();
-      _openSub?.cancel();
-      _closeSub = null;
-      _errorSub = null;
-      _openSub = null;
-      for (final channel in _channels.values) {
-        try {
-          channel.leave();
-        } catch (e) {
-          _logger.fine('Error leaving channel during cleanup: $e');
-        }
-      }
-      _channels.clear();
-      _socket?.dispose();
-      _socket = null;
+      _disposeSocket();
     }
 
     _updateState(ConnectionState.connecting);
@@ -179,19 +167,46 @@ class WebSocketManager {
 
     } catch (e) {
       _logger.severe('Connection failed: $e');
-      _updateState(ConnectionState.failed);
-      _scheduleReconnect();
+      // Don't overwrite authFailed or schedule an expired-JWT retry loop
+      if (_state != ConnectionState.authFailed) {
+        if (_isTokenExpired() || _isAuthRejectionError(e)) {
+          _triggerAuthFailed('connect error: $e');
+        } else {
+          _updateState(ConnectionState.failed);
+          _scheduleReconnect();
+        }
+      }
       rethrow; // Re-throw so caller knows connection failed
     }
   }
 
   /// Join a Phoenix channel
   /// Returns the server's join response (e.g., status, stale_tables, etc.)
-  Future<Map<String, dynamic>> joinChannel(String topic, Map<String, dynamic> params) async {
+  ///
+  /// Concurrent calls for the same [topic] while a join is already in flight
+  /// share the same future instead of tearing down and re-joining the channel.
+  Future<Map<String, dynamic>> joinChannel(String topic, Map<String, dynamic> params) {
     if (!isConnected) {
       throw StateError('Not connected to server');
     }
 
+    final inFlight = _inFlightJoins[topic];
+    if (inFlight != null) {
+      _logger.info('Join already in flight for $topic, awaiting existing join');
+      return inFlight;
+    }
+
+    final future = _joinChannelImpl(topic, params);
+    _inFlightJoins[topic] = future;
+    future.whenComplete(() {
+      if (identical(_inFlightJoins[topic], future)) {
+        _inFlightJoins.remove(topic);
+      }
+    });
+    return future;
+  }
+
+  Future<Map<String, dynamic>> _joinChannelImpl(String topic, Map<String, dynamic> params) async {
     try {
       // Leave existing channel with this topic if present in our map
       if (_channels.containsKey(topic)) {
@@ -266,7 +281,17 @@ class WebSocketManager {
 
     // Mark as intentional to prevent auto-reconnect
     _intentionalDisconnect = true;
+    _cancelReconnectTimer();
+    _disposeSocket();
+    _updateState(ConnectionState.disconnected);
+  }
 
+  void _cancelReconnectTimer() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+  }
+
+  void _disposeSocket() {
     // Cancel stream subscriptions to prevent stale callbacks
     _closeSub?.cancel();
     _errorSub?.cancel();
@@ -275,15 +300,62 @@ class WebSocketManager {
     _errorSub = null;
     _openSub = null;
 
+    _inFlightJoins.clear();
+
     // Leave all channels
     for (final channel in _channels.values) {
-      channel.leave();
+      try {
+        channel.leave();
+      } catch (e) {
+        _logger.fine('Error leaving channel during cleanup: $e');
+      }
     }
     _channels.clear();
 
     _socket?.dispose();
     _socket = null;
-    _updateState(ConnectionState.disconnected);
+  }
+
+  /// Returns true if the current connection token is a JWT whose `exp` claim
+  /// has passed (with a 5-second safety skew). Non-JWT tokens return false.
+  bool _isTokenExpired() {
+    final token = _connectionParams?['token']?.toString();
+    if (token == null || token.isEmpty) return false;
+    final parts = token.split('.');
+    if (parts.length != 3) return false;
+    try {
+      final payload = utf8.decode(base64Url.decode(base64Url.normalize(parts[1])));
+      final claims = jsonDecode(payload);
+      if (claims is Map && claims['exp'] is num) {
+        final expSec = (claims['exp'] as num).toInt();
+        final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        return nowSec >= expSec - 5;
+      }
+    } catch (_) {
+      // Non-JWT or malformed token — fall back to other heuristics
+    }
+    return false;
+  }
+
+  /// Returns true if [error] looks like an HTTP 401/403 WebSocket upgrade
+  /// rejection from Phoenix UserSocket.connect returning `:error`.
+  bool _isAuthRejectionError(dynamic error) {
+    final raw = error is PhoenixSocketErrorEvent ? (error.error ?? error) : error;
+    final msg = raw.toString().toLowerCase();
+    return msg.contains('not upgraded to websocket') ||
+        msg.contains('403') ||
+        msg.contains('401') ||
+        msg.contains('unauthorized') ||
+        msg.contains('forbidden');
+  }
+
+  /// Stop all reconnect loops (including phoenix_socket's internal timer) and
+  /// transition to [ConnectionState.authFailed] so the caller refreshes the JWT.
+  void _triggerAuthFailed(String reason) {
+    _logger.warning('Auth failure detected ($reason) — stopping reconnect loop for token refresh');
+    _cancelReconnectTimer();
+    _disposeSocket();
+    _updateState(ConnectionState.authFailed);
   }
 
   /// Send a message to the server
@@ -452,14 +524,26 @@ class WebSocketManager {
   void _onError(error) {
     _logger.severe('WebSocket error: $error');
 
-    // If error occurs very quickly after connection attempt (< 2 seconds),
+    if (_state == ConnectionState.authFailed) return;
+
+    if (_isTokenExpired()) {
+      _triggerAuthFailed('JWT expired');
+      return;
+    }
+
+    if (_isAuthRejectionError(error)) {
+      _triggerAuthFailed('server rejected upgrade: $error');
+      return;
+    }
+
+    // Fallback for platforms (e.g. Web) where the browser hides HTTP 403 status:
+    // if error occurs very quickly after connection attempt (< 2 seconds),
     // it's likely an auth failure (token expired/invalid)
     final timeSinceConnect = _connectStartTime != null
         ? DateTime.now().difference(_connectStartTime!).inMilliseconds
         : 999999;
     if (timeSinceConnect < 2000 && _state == ConnectionState.connecting) {
-      _logger.warning('Connection rejected quickly - likely auth failure (token expired?)');
-      _updateState(ConnectionState.authFailed);
+      _triggerAuthFailed('connection rejected quickly (${timeSinceConnect}ms)');
     } else {
       _updateState(ConnectionState.failed);
     }
@@ -475,6 +559,13 @@ class WebSocketManager {
       return;
     }
 
+    // If the JWT expired while connected (or during reconnect retries),
+    // stop retrying with the dead token and notify the caller to refresh.
+    if (_isTokenExpired()) {
+      _triggerAuthFailed('JWT expired on socket close');
+      return;
+    }
+
     // Track quick failures - if connection closes quickly after connect attempt,
     // it's likely an auth rejection (expired token)
     final timeSinceConnect = _connectStartTime != null
@@ -486,8 +577,7 @@ class WebSocketManager {
       _logger.warning('Quick connection failure detected ($_quickFailureCount/$_quickFailureThreshold)');
 
       if (_quickFailureCount >= _quickFailureThreshold) {
-        _logger.warning('Multiple quick failures - likely auth failure (token expired?)');
-        _updateState(ConnectionState.authFailed);
+        _triggerAuthFailed('quick close (${timeSinceConnect}ms)');
         return;
       }
     } else {
@@ -501,9 +591,13 @@ class WebSocketManager {
 
   /// Schedule automatic reconnection
   void _scheduleReconnect() {
-    // Don't reconnect if disconnect was intentional
-    if (_intentionalDisconnect) {
-      _logger.info('Skipping reconnect - disconnect was intentional');
+    // Don't reconnect if disconnect was intentional or auth failed
+    if (_intentionalDisconnect || _state == ConnectionState.authFailed) {
+      _logger.info('Skipping reconnect (intentional=$_intentionalDisconnect, state=$_state)');
+      return;
+    }
+
+    if (_reconnectTimer?.isActive ?? false) {
       return;
     }
 
@@ -519,8 +613,12 @@ class WebSocketManager {
     final delay = reconnectDelay * _reconnectAttempts;
     _logger.info('Reconnecting in ${delay.inSeconds}s (attempt $_reconnectAttempts/$maxReconnectAttempts)');
 
-    Future.delayed(delay, () {
-      connect();
+    _reconnectTimer = Timer(delay, () {
+      _reconnectTimer = null;
+      if (_intentionalDisconnect || _state == ConnectionState.authFailed) return;
+      connect().catchError((e) {
+        _logger.warning('Scheduled reconnect failed: $e');
+      });
     });
   }
 
