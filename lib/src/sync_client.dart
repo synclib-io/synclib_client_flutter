@@ -698,6 +698,10 @@ class SyncClient {
 
   bool _isInitialized = false;
   bool _hasConnectedOnce = false;
+  /// Cache of local SQLite column metadata per table:
+  /// `table -> { lowercaseColumnName: UPPERCASE_DECLARED_TYPE }`.
+  /// Populated via `PRAGMA table_info` and cleared whenever migrations run.
+  final Map<String, Map<String, String>> _tableColumnTypesCache = {};
 
   /// True while a call to [connect] is in progress. Used by
   /// [_handleStateChange] to skip its auto-rejoin of channels when an
@@ -2018,15 +2022,27 @@ class SyncClient {
 
     for (final table in tables) {
       try {
-        // Stripped content has NULL/null document OR _stripped flag in document
-        final result = await _db!.read('''
-          SELECT "id" FROM ${_quoteId(table)}
-          WHERE "document" IS NULL
-             OR json("document") IS NULL
-             OR json("document") = 'null'
-             OR json_extract("document", '\$._stripped') = 1
-             OR json_extract("document", '\$._stripped') = true
-        ''');
+        final colTypes = await _ensureTableColumnTypes(table);
+        final List<Map<String, dynamic>> result;
+        if (colTypes == null || colTypes.containsKey('document')) {
+          // Document-mode table: stripped content has NULL document OR _stripped flag in document
+          result = await _db!.read('''
+            SELECT "id" FROM ${_quoteId(table)}
+            WHERE "document" IS NULL
+               OR json("document") IS NULL
+               OR json("document") = 'null'
+               OR json_extract("document", '\$._stripped') = 1
+               OR json_extract("document", '\$._stripped') = true
+          ''');
+        } else if (colTypes.containsKey('_stripped')) {
+          // Columnar-mode table: server sets top-level _stripped = 1 on paywalled rows
+          result = await _db!.read('''
+            SELECT "id" FROM ${_quoteId(table)}
+            WHERE "_stripped" = 1
+          ''');
+        } else {
+          continue;
+        }
 
         for (final row in result) {
           rows.add(RowRef(table: table, rowId: row['id'] as String));
@@ -3130,6 +3146,10 @@ class SyncClient {
         return 0;
       }
 
+      // Warm column-type cache so _generateSql filters server-only columns
+      // and picks jsonb() vs plain JSON text based on local SQLite column type.
+      await _ensureTableColumnTypes(table);
+
       // Apply batch
       await _db!.beginBulkRemote();
       int skippedCount = 0;
@@ -3518,6 +3538,8 @@ class SyncClient {
         }
       }
 
+      await _ensureTableColumnTypes(change.table);
+
       // Check if change contains JSONB data that needs parameterized query
       final hasJsonbData = change.data != null &&
         (change.data is Map || change.data is List ||
@@ -3563,6 +3585,12 @@ class SyncClient {
 
     // Use lock to ensure serial processing with snapshot batches
     await _batchLock.synchronized(() async {
+      // Pre-warm column-type caches for all tables in this batch before
+      // starting the bulk transaction.
+      for (final table in changes.map((c) => c.table).toSet()) {
+        await _ensureTableColumnTypes(table);
+      }
+
       // Use bulk mode for efficiency
       await _db!.beginBulkRemote();
       int deletedCount = 0;
@@ -3701,6 +3729,8 @@ class SyncClient {
       _logger.severe('Error checking if table ${batch.table} exists: $e');
       return;
     }
+
+    await _ensureTableColumnTypes(batch.table);
 
     // Apply each row to the database
     await _db!.beginBulkRemote();
@@ -3932,6 +3962,7 @@ class SyncClient {
         // Update schema version
         await _db!.setSchemaVersion(version);
         await _db!.exec('COMMIT');
+        _tableColumnTypesCache.clear();
         _logger.info('Successfully applied migration v$version');
       } catch (e, stack) {
         await _db!.exec('ROLLBACK');
@@ -4011,8 +4042,88 @@ class SyncClient {
     }
   }
 
+  /// Clear cached local PRAGMA table_info metadata (call after ad-hoc DDL).
+  void invalidateSchemaCache() {
+    _tableColumnTypesCache.clear();
+  }
+
+  /// Ensure local column-type metadata is loaded for [table].
+  /// Returns a map of lowercase column name -> UPPERCASE SQLite declared type,
+  /// or null if the table cannot be introspected yet.
+  Future<Map<String, String>?> _ensureTableColumnTypes(String table) async {
+    final cached = _tableColumnTypesCache[table];
+    if (cached != null) return cached;
+    if (_db == null) return null;
+
+    try {
+      final pragma = await _db!.read('PRAGMA table_info(${_quoteId(table)})');
+      if (pragma.isEmpty) return null;
+      final types = <String, String>{};
+      for (final row in pragma) {
+        final name = row['name'] as String?;
+        if (name != null && name.isNotEmpty) {
+          types[name.toLowerCase()] = (row['type'] as String? ?? '').toUpperCase();
+        }
+      }
+      if (types.isNotEmpty) {
+        _tableColumnTypesCache[table] = types;
+        return types;
+      }
+    } catch (_) {
+      // Table may not exist yet; leave uncached.
+    }
+    return null;
+  }
+
+  /// Whether [colName] should store Map/List values as SQLite binary `jsonb(?)`
+  /// rather than plain UTF-8 JSON `TEXT`.
+  ///
+  /// When [colTypes] is known from `PRAGMA table_info`, only columns declared
+  /// as `BLOB` or `JSONB` (e.g. legacy `document BLOB`) use `jsonb()`; `TEXT`
+  /// columns on columnar tables store plain JSON strings so web, Expo, and
+  /// Flutter SQLite read identical text. When [colTypes] is unknown (e.g.
+  /// isolated unit tests without a DB), defaults to `true` for backward compat.
+  bool _isJsonbColumn(Map<String, String>? colTypes, String colName) {
+    if (colTypes == null) return true;
+    final declared = colTypes[colName] ?? '';
+    return declared.contains('BLOB') || declared.contains('JSONB');
+  }
+
+  @visibleForTesting
+  String generateSqlForTest(
+    ChangeMessage change, {
+    Map<String, String>? columnTypes,
+  }) {
+    if (columnTypes != null) {
+      _tableColumnTypesCache[change.table] = {
+        for (final e in columnTypes.entries)
+          e.key.toLowerCase(): e.value.toUpperCase(),
+      };
+    } else {
+      _tableColumnTypesCache.remove(change.table);
+    }
+    return _generateSql(change);
+  }
+
+  @visibleForTesting
+  ({String sql, List<String?> params}) generateSqlWithParamsForTest(
+    ChangeMessage change, {
+    Map<String, String>? columnTypes,
+  }) {
+    if (columnTypes != null) {
+      _tableColumnTypesCache[change.table] = {
+        for (final e in columnTypes.entries)
+          e.key.toLowerCase(): e.value.toUpperCase(),
+      };
+    } else {
+      _tableColumnTypesCache.remove(change.table);
+    }
+    return _generateSqlWithParams(change);
+  }
+
   /// Generate SQL statement from change message
   String _generateSql(ChangeMessage change) {
+    final colTypes = _tableColumnTypesCache[change.table];
     // Filter out server-only fields and map field names
     Map<String, dynamic> filteredData = {};
 
@@ -4029,6 +4140,10 @@ class SyncClient {
         // But the document JSON has camelCase like userId, createdAt
         String normalizedKey = key.toLowerCase();
 
+        // Drop server-only or not-yet-migrated columns so older clients never
+        // fail with "table X has no column named Y".
+        if (colTypes != null && !colTypes.containsKey(normalizedKey)) continue;
+
         filteredData[normalizedKey] = value;
       }
     }
@@ -4037,13 +4152,17 @@ class SyncClient {
 
     switch (change.operation) {
       case 'insert':
+      case 'upsert':
         // Use INSERT ON CONFLICT DO UPDATE to only update provided columns.
         // INSERT OR REPLACE wipes all non-provided columns to NULL which
         // destroys data like last_modified_ms when broadcasts send partial rows.
         final columns = ['"id"', ...filteredData.keys.map((k) => _quoteId(k))].join(', ');
-        final values = ['\'${_escapeSql(change.rowId)}\'', ...filteredData.values.map((v) => _formatSqlValue(v))].join(', ');
+        final values = [
+          '\'${_escapeSql(change.rowId)}\'',
+          ...filteredData.entries.map((e) => _formatSqlValue(e.value, useJsonb: _isJsonbColumn(colTypes, e.key))),
+        ].join(', ');
         final updates = filteredData.entries
-          .map((e) => '${_quoteId(e.key)} = ${_formatSqlValue(e.value)}')
+          .map((e) => '${_quoteId(e.key)} = ${_formatSqlValue(e.value, useJsonb: _isJsonbColumn(colTypes, e.key))}')
           .join(', ');
         if (filteredData.isEmpty) {
           return 'INSERT OR IGNORE INTO $qt ("id") VALUES (\'${_escapeSql(change.rowId)}\')';
@@ -4054,9 +4173,12 @@ class SyncClient {
         // Use UPSERT so that rows the client hasn't seen yet are created
         // (e.g., server broadcasts an update for a row inserted before the client connected)
         final updateColumns = ['"id"', ...filteredData.keys.map((k) => _quoteId(k))].join(', ');
-        final updateValues = ['\'${_escapeSql(change.rowId)}\'', ...filteredData.values.map((v) => _formatSqlValue(v))].join(', ');
+        final updateValues = [
+          '\'${_escapeSql(change.rowId)}\'',
+          ...filteredData.entries.map((e) => _formatSqlValue(e.value, useJsonb: _isJsonbColumn(colTypes, e.key))),
+        ].join(', ');
         final updates = filteredData.entries
-          .map((e) => '${_quoteId(e.key)} = ${_formatSqlValue(e.value)}')
+          .map((e) => '${_quoteId(e.key)} = ${_formatSqlValue(e.value, useJsonb: _isJsonbColumn(colTypes, e.key))}')
           .join(', ');
         if (filteredData.isEmpty) {
           return 'INSERT OR IGNORE INTO $qt ("id") VALUES (\'${_escapeSql(change.rowId)}\')';
@@ -4072,8 +4194,9 @@ class SyncClient {
     }
   }
 
-  /// Generate SQL with parameters for JSONB data
+  /// Generate SQL with parameters for JSONB / complex data
   ({String sql, List<String?> params}) _generateSqlWithParams(ChangeMessage change) {
+    final colTypes = _tableColumnTypesCache[change.table];
     final data = change.data as Map<String, dynamic>;
     final params = <String?>[];
 
@@ -4089,8 +4212,11 @@ class SyncClient {
 
       if (key == 'id' || key == 'updated_at' || key == 'inserted_at') continue;
 
+      final normalizedKey = key.toLowerCase();
+      if (colTypes != null && !colTypes.containsKey(normalizedKey)) continue;
+
       // Normalize column name to lowercase to match schema (values stay as-is)
-      filteredData[key.toLowerCase()] = value;
+      filteredData[normalizedKey] = value;
     }
 
     final qt = _quoteId(change.table);
@@ -4100,10 +4226,12 @@ class SyncClient {
       case 'upsert':
         final columns = ['"id"', ...filteredData.keys.map((k) => _quoteId(k))].join(', ');
 
-        // Build placeholders - use jsonb(?) for Map/List values, ? for others
+        // Build placeholders - use jsonb(?) for Map/List values in BLOB/JSONB
+        // columns, plain ? (JSON text) for TEXT columns.
         final placeholderList = <String>['?']; // id is always a simple value
-        for (final value in filteredData.values) {
-          if (value is Map || value is List) {
+        for (final entry in filteredData.entries) {
+          final value = entry.value;
+          if ((value is Map || value is List) && _isJsonbColumn(colTypes, entry.key)) {
             placeholderList.add('jsonb(?)');
           } else {
             placeholderList.add('?');
@@ -4133,7 +4261,8 @@ class SyncClient {
         final updateClauses = <String>[];
         for (final entry in filteredData.entries) {
           if (entry.value is Map || entry.value is List) {
-            updateClauses.add('${_quoteId(entry.key)} = jsonb(?)');
+            final rhs = _isJsonbColumn(colTypes, entry.key) ? 'jsonb(?)' : '?';
+            updateClauses.add('${_quoteId(entry.key)} = $rhs');
             params.add(jsonEncode(entry.value));
           } else if (entry.value is bool) {
             updateClauses.add('${_quoteId(entry.key)} = ?');
@@ -4153,8 +4282,9 @@ class SyncClient {
         final updateColumns = ['"id"', ...filteredData.keys.map((k) => _quoteId(k))].join(', ');
 
         final updatePlaceholderList = <String>['?']; // id
-        for (final value in filteredData.values) {
-          if (value is Map || value is List) {
+        for (final entry in filteredData.entries) {
+          final value = entry.value;
+          if ((value is Map || value is List) && _isJsonbColumn(colTypes, entry.key)) {
             updatePlaceholderList.add('jsonb(?)');
           } else {
             updatePlaceholderList.add('?');
@@ -4178,7 +4308,8 @@ class SyncClient {
         final updateSetClauses = <String>[];
         for (final entry in filteredData.entries) {
           if (entry.value is Map || entry.value is List) {
-            updateSetClauses.add('${_quoteId(entry.key)} = jsonb(?)');
+            final rhs = _isJsonbColumn(colTypes, entry.key) ? 'jsonb(?)' : '?';
+            updateSetClauses.add('${_quoteId(entry.key)} = $rhs');
             params.add(jsonEncode(entry.value));
           } else if (entry.value is bool) {
             updateSetClauses.add('${_quoteId(entry.key)} = ?');
@@ -4203,7 +4334,7 @@ class SyncClient {
   }
 
   /// Format a value for SQL
-  String _formatSqlValue(dynamic value) {
+  String _formatSqlValue(dynamic value, {bool useJsonb = true}) {
     if (value == null) {
       return 'null';
     } else if (value is String) {
@@ -4213,16 +4344,11 @@ class SyncClient {
     } else if (value is num) {
       return value.toString();
     } else if (value is Map || value is List) {
-      // For complex types (JSONB, arrays), encode as JSON string
-      // final jsonString = jsonb.encode(value); // jsonEncode(value);
-      // return "'${_escapeSql(jsonString)}'";
-
-      // could try like this...
-      // For complex types (JSONB, arrays), use SQLite's jsonb() function
-      // This creates proper JSONB binary format for efficient storage/querying
       final jsonString = jsonEncode(value);
-      return "jsonb('${_escapeSql(jsonString)}')";
-
+      if (useJsonb) {
+        return "jsonb('${_escapeSql(jsonString)}')";
+      }
+      return "'${_escapeSql(jsonString)}'";
     } else {
       return value.toString();
     }
