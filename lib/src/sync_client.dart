@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'connection/websocket_manager.dart';
 import 'protocol/message.dart';
 import 'protocol/codec.dart';
+import 'background_push.dart';
 
 /// Default block size for Merkle verification (rows per block).
 /// Server provides this value; this is only a fallback.
@@ -529,6 +530,23 @@ class SyncClientConfig {
   /// via is_array_field? (e.g. triballeaders, subscribedto, participants).
   final List<String> merkleSkipColumns;
 
+  /// Optional native background push adapter (e.g. `SynclibBackgroundPush.instance`
+  /// from `synclib_flutter`). Enables zero-VM iOS (`URLSession.background` +
+  /// `BGProcessingTask`) and Android (`WorkManager`) outbox flushing.
+  final BackgroundPushAdapter? backgroundPush;
+
+  /// Active signed-in user id, used to isolate background push receipts per user.
+  final String? userId;
+
+  /// Optional `/api/auth/refresh-token` URL used by the native worker on 401.
+  final String? refreshTokenUrl;
+
+  /// Optional provider returning the stored refresh token for native background jobs.
+  final Future<String?> Function()? getRefreshToken;
+
+  /// Invoked when a native background push rotated the JWT / refresh token pair.
+  final Future<void> Function(BackgroundRotatedTokens tokens)? onTokensRotated;
+
   const SyncClientConfig({
     required this.dbPath,
     required this.serverUrl,
@@ -545,6 +563,11 @@ class SyncClientConfig {
     this.periodicSyncInterval,
     this.merkleVerifyInterval,
     this.merkleSkipColumns = const ['row_hash'],
+    this.backgroundPush,
+    this.userId,
+    this.refreshTokenUrl,
+    this.getRefreshToken,
+    this.onTokensRotated,
   });
 }
 
@@ -1078,6 +1101,16 @@ class SyncClient {
     // Remember connect params for the HTTP fallback, which runs without the
     // socket (so `env` still selects the right per-app schema).
     _connectExtra = extra;
+
+    // Reconcile any background push acks written while the app was suspended/killed
+    // before we connect and push, so already-delivered rows aren't re-pushed.
+    if (config.backgroundPush?.isSupported == true) {
+      try {
+        await reconcileBackgroundPush();
+      } catch (e) {
+        _logger.warning('reconcileBackgroundPush on connect failed: $e');
+      }
+    }
 
     // Tell [_handleStateChange] to skip its auto-rejoin while we're in
     // here — we'll call [_joinChannels] explicitly below. See the field
@@ -2570,6 +2603,264 @@ class SyncClient {
         .map((a) => ChangeAck.fromMap(Map<String, dynamic>.from(a as Map)))
         .toList();
   }
+
+  /// Export pending local SQLite outbox rows (`_synclib_changes`) grouped by
+  /// push channel into ready-to-POST HTTP batches for native background workers.
+  Future<List<BackgroundPushBatch>> exportPendingPushBatches({String? env}) async {
+    final channels = _pushChannels;
+    if (channels.isEmpty || _db == null) return const [];
+
+    final pending = await _db!.getPendingChanges(limit: config.pushBatchSize * 4);
+    if (pending.isEmpty) return const [];
+
+    final pushUrl = memberSyncUri('/push').toString();
+    final batches = <BackgroundPushBatch>[];
+
+    for (final channel in channels) {
+      final tableSet = channel.allTableNames.toSet();
+      final matching = pending.where((c) => tableSet.contains(c.tableName)).toList();
+      if (matching.isEmpty) continue;
+
+      for (var i = 0; i < matching.length; i += config.pushBatchSize) {
+        final end = (i + config.pushBatchSize < matching.length)
+            ? i + config.pushBatchSize
+            : matching.length;
+        final slice = matching.sublist(i, end);
+        final changeMaps = slice
+            .map((c) => <String, dynamic>{
+                  'local_seqnum': c.seqnum,
+                  'table': c.tableName,
+                  'row_id': c.rowId,
+                  'operation': c.operation.name,
+                  if (c.data != null) 'data': _parseJson(c.data!),
+                })
+            .toList();
+        final refs = slice
+            .map((c) => BackgroundChangeRef(
+                  localSeqnum: c.seqnum,
+                  tableName: c.tableName,
+                  rowId: c.rowId,
+                ))
+            .toList();
+        batches.add(BackgroundPushBatch(
+          topic: channel.topic,
+          pushUrl: pushUrl,
+          bodyJson: jsonEncode({
+            ..._scopeQuery(channel.topic, env),
+            'pending_changes': changeMaps,
+          }),
+          changeRefs: refs,
+        ));
+      }
+    }
+
+    return batches;
+  }
+
+  /// Settle acks (and rotated tokens) written by the native background worker
+  /// while the app was suspended or killed. Safe to call repeatedly.
+  Future<({int settled, int rejected})> applyBackgroundPushReceipt(
+    BackgroundPushReceipt receipt,
+  ) async {
+    if (config.userId != null &&
+        receipt.userId != null &&
+        receipt.userId != config.userId) {
+      return (settled: 0, rejected: 0);
+    }
+
+    if (receipt.rotatedTokens != null && receipt.rotatedTokens!.token.isNotEmpty) {
+      _currentToken = receipt.rotatedTokens!.token;
+      if (config.onTokensRotated != null) {
+        await config.onTokensRotated!(receipt.rotatedTokens!);
+      }
+    }
+
+    int settled = 0;
+    int rejected = 0;
+
+    for (final batch in receipt.batches) {
+      final refMap = <int, BackgroundChangeRef>{
+        for (final r in batch.changeRefs) r.localSeqnum: r,
+      };
+      for (final ack in batch.acks) {
+        try {
+          await _settleAckedChange(ack.localSeqnum);
+        } catch (e) {
+          _logger.warning('Background ack delete failed for ${ack.localSeqnum}: $e');
+        }
+        if (ack.success) {
+          settled++;
+          final ref = refMap[ack.localSeqnum];
+          if (ref != null && ack.serverSeqnum != null) {
+            await _updateLocalSeqnum(ref.tableName, ref.rowId, ack.serverSeqnum!);
+          }
+        } else {
+          rejected++;
+          _logger.warning(
+              'Background push change ${ack.localSeqnum} rejected: ${ack.error}');
+        }
+      }
+    }
+
+    return (settled: settled, rejected: rejected);
+  }
+
+  /// Push-only stateless HTTP outbox drain (no WebSocket connect, no pulls).
+  /// Safe for foreground manual flush, connectivity recovery, or headless tasks.
+  Future<OutboxFlushResult> flushOutboxOverHttp({
+    Duration maxDuration = const Duration(seconds: 20),
+    Future<String?> Function()? onAuthExpired,
+    String? token,
+    String? env,
+  }) async {
+    if (_db == null) {
+      return const OutboxFlushResult(pushed: 0, failed: 0, remaining: 0);
+    }
+    final channels = _pushChannels;
+    if (channels.isEmpty) {
+      final rem = (await _db!.getPendingChanges(limit: 1)).length;
+      return OutboxFlushResult(pushed: 0, failed: 0, remaining: rem);
+    }
+
+    final deadline = DateTime.now().add(maxDuration);
+    var authToken = token ?? _currentToken;
+    var pushed = 0;
+    var failed = 0;
+    var authFailed = false;
+    var refreshedOnce = false;
+
+    while (DateTime.now().isBefore(deadline)) {
+      final pending = await _db!.getPendingChanges(limit: config.pushBatchSize);
+      if (pending.isEmpty) break;
+
+      var progressed = false;
+      for (final channel in channels) {
+        if (!DateTime.now().isBefore(deadline)) break;
+        final tableSet = channel.allTableNames.toSet();
+        final changes = pending.where((c) => tableSet.contains(c.tableName)).toList();
+        if (changes.isEmpty) continue;
+
+        final changeMaps = changes
+            .map((c) => <String, dynamic>{
+                  'local_seqnum': c.seqnum,
+                  'table': c.tableName,
+                  'row_id': c.rowId,
+                  'operation': c.operation.name,
+                  if (c.data != null) 'data': _parseJson(c.data!),
+                })
+            .toList();
+
+        List<ChangeAck> acks;
+        try {
+          acks = await httpPush(channel.topic, changeMaps, token: authToken, env: env);
+        } on HttpSyncException catch (err) {
+          if (err.statusCode == 401 && !refreshedOnce && onAuthExpired != null) {
+            refreshedOnce = true;
+            final fresh = await onAuthExpired();
+            if (fresh != null && fresh.isNotEmpty) {
+              authToken = fresh;
+              _currentToken = fresh;
+              acks = await httpPush(channel.topic, changeMaps, token: authToken, env: env);
+            } else {
+              authFailed = true;
+              break;
+            }
+          } else if (err.statusCode == 401) {
+            authFailed = true;
+            break;
+          } else {
+            rethrow;
+          }
+        }
+
+        for (final ack in acks) {
+          final change = changes.where((c) => c.seqnum == ack.localSeqnum).firstOrNull;
+          try {
+            await _settleAckedChange(ack.localSeqnum, pushed: change);
+            progressed = true;
+          } catch (e) {
+            _logger.warning('flushOutboxOverHttp delete failed for ${ack.localSeqnum}: $e');
+          }
+          if (ack.success) {
+            pushed++;
+            if (change != null && ack.serverSeqnum != null) {
+              await _updateLocalSeqnum(change.tableName, change.rowId, ack.serverSeqnum!);
+            }
+          } else {
+            failed++;
+          }
+        }
+      }
+
+      if (authFailed || !progressed) break;
+    }
+
+    final remaining = (await _db!.getPendingChanges(limit: 1000)).length;
+    return OutboxFlushResult(
+      pushed: pushed,
+      failed: failed,
+      remaining: remaining,
+      authFailed: authFailed,
+    );
+  }
+
+  /// Hand pending offline writes to the configured native background adapter
+  /// (iOS URLSession.background / Android WorkManager). No-ops when empty/unsupported.
+  Future<bool> scheduleBackgroundPush({String? env, String? token, String? refreshToken}) async {
+    final adapter = config.backgroundPush;
+    if (adapter == null || !adapter.isSupported) return false;
+
+    final batches = await exportPendingPushBatches(env: env);
+    if (batches.isEmpty) {
+      await adapter.cancelBackgroundPush();
+      return false;
+    }
+
+    final authToken = token ?? _currentToken;
+    if (authToken == null || authToken.isEmpty) return false;
+
+    final rt = refreshToken ??
+        (config.getRefreshToken != null ? await config.getRefreshToken!() : null);
+
+    await adapter.scheduleBackgroundPush(BackgroundPushJob(
+      userId: config.userId,
+      clientId: config.clientId,
+      refreshUrl: config.refreshTokenUrl,
+      accessToken: authToken,
+      refreshToken: rt,
+      batches: batches,
+    ));
+    return true;
+  }
+
+  /// Consume any acks/rotated tokens produced by the native background worker,
+  /// settle `_synclib_changes`, and cancel pending OS jobs while foreground takes over.
+  Future<({int settled, int rejected})> reconcileBackgroundPush() async {
+    final adapter = config.backgroundPush;
+    if (adapter == null || !adapter.isSupported) {
+      return (settled: 0, rejected: 0);
+    }
+
+    final receipt = await adapter.consumeBackgroundAcks();
+    final res = receipt != null
+        ? await applyBackgroundPushReceipt(receipt)
+        : (settled: 0, rejected: 0);
+    await adapter.cancelBackgroundPush();
+    return res;
+  }
+
+  /// Cancel scheduled OS background jobs and wipe native-stored credentials (call on sign-out).
+  Future<void> cancelBackgroundPush() async {
+    final adapter = config.backgroundPush;
+    if (adapter == null || !adapter.isSupported) return;
+    await adapter.cancelBackgroundPush();
+  }
+
+  /// Lifecycle hook: call when app transitions to background/paused.
+  Future<bool> onAppBackground() => scheduleBackgroundPush();
+
+  /// Lifecycle hook: call when app returns to foreground/resumed.
+  Future<({int settled, int rejected})> onAppForeground() => reconcileBackgroundPush();
 
   /// Pull one table over HTTP, paging by seqnum cursor until a page stops
   /// filling. Starts from the table's stored cursor (see [_tableCursorUnit]),
